@@ -8,7 +8,7 @@ pub mod claude;
 pub mod codex;
 pub mod opencode;
 
-use crate::{Adapter, Event, Provider};
+use crate::{Adapter, Event, Handoff, Provider, Task};
 
 /// The adapter for `p`, or `None` if tierdrop cannot drive it yet.
 pub fn for_provider(p: Provider) -> Option<Box<dyn Adapter>> {
@@ -40,6 +40,38 @@ pub fn is_quota(text: &str) -> bool {
     ];
     let t = text.to_lowercase();
     PHRASES.iter().any(|p| t.contains(p))
+}
+
+/// Current Unix time in milliseconds (0 if the clock is before the epoch).
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The prompt to send: the task's prompt, plus the handoff summary when the
+/// task resumes work another provider started. There is no CLI-level session
+/// resume across providers, so the context travels inside the prompt.
+pub(crate) fn prompt_with_handoff(task: &Task, resume: Option<&Handoff>) -> String {
+    let Some(h) = resume else {
+        return task.prompt.clone();
+    };
+    let mut p = format!(
+        "{}\n\n---\nContext from a previous agent that was interrupted before finishing this task:\n{}",
+        task.prompt,
+        h.summary.trim()
+    );
+    if !h.files_touched.is_empty() {
+        let files: Vec<String> = h
+            .files_touched
+            .iter()
+            .map(|f| f.display().to_string())
+            .collect();
+        p.push_str(&format!("\nFiles touched so far: {}", files.join(", ")));
+    }
+    p.push_str("\nContinue from where it stopped; do not redo finished work.");
+    p
 }
 
 /// What closes the turn when the process died without the CLI saying so.
@@ -96,7 +128,6 @@ pub fn truncate(s: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
-#[allow(dead_code)] // used by the adapter tests; remove once all four are ported
 pub(crate) mod test_support {
     use crate::Adapter;
 
@@ -141,6 +172,46 @@ mod tests {
         assert!(
             matches!(&signal[0], Event::TurnEnd { ok: false, error: Some(e), .. } if e.contains("signal"))
         );
+    }
+
+    #[test]
+    fn quota_detection_on_real_stderr_fixtures() {
+        // A real non-quota failure (model not available) must not read as quota.
+        assert!(!is_quota(&test_support::fixture(
+            "codex",
+            "modelo-no-disponible.stderr"
+        )));
+        // The real OpenCode log line for the main agent (`small=false`) is quota.
+        let real = test_support::fixture("opencode", "limite-gratis.stderr");
+        let line = real.lines().find(|l| l.contains("small=false")).unwrap();
+        assert!(is_quota(line), "{line}");
+        // Antigravity's real stderr on an exhausted account.
+        assert!(is_quota(&test_support::fixture(
+            "antigravity",
+            "limite-cuota.stderr"
+        )));
+    }
+
+    #[test]
+    fn handoff_is_appended_to_the_prompt() {
+        let task = Task::new("fix the bug", ".");
+        assert_eq!(prompt_with_handoff(&task, None), "fix the bug");
+        let h = Handoff {
+            summary: "  edited parser  ".into(),
+            files_touched: vec!["src/a.rs".into(), "src/b.rs".into()],
+        };
+        let p = prompt_with_handoff(&task, Some(&h));
+        assert!(p.starts_with("fix the bug\n\n---\n"), "{p}");
+        assert!(p.contains("\nedited parser\n"), "{p}");
+        assert!(
+            p.contains("Files touched so far: src/a.rs, src/b.rs"),
+            "{p}"
+        );
+        let bare = Handoff {
+            summary: "x".into(),
+            files_touched: vec![],
+        };
+        assert!(!prompt_with_handoff(&task, Some(&bare)).contains("Files touched"));
     }
 
     #[test]
