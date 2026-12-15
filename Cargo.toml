@@ -7,7 +7,7 @@ version = "0.0.1"
 edition = "2021"
 license = "MIT"
 authors = ["Benjamín González"]
-repository = "https://github.com/benjamingonzalez/tierdrop"
+repository = "https://github.com/benjagc2002/tierdrop"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
