@@ -1,0 +1,15 @@
+[package]
+name = "tierdrop"
+description = "Run coding-agent CLIs in parallel, free tiers first, with automatic fallback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+tierdrop-core = { path = "../tierdrop-core" }
+clap.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
