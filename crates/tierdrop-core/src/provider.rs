@@ -12,15 +12,18 @@ pub enum Provider {
     Codex,
     Gemini,
     Opencode,
+    /// Google Antigravity's CLI (`agy`).
+    Antigravity,
 }
 
 impl Provider {
     /// Every provider, in default ladder order.
-    pub const ALL: [Provider; 4] = [
+    pub const ALL: [Provider; 5] = [
         Provider::Claude,
         Provider::Codex,
         Provider::Gemini,
         Provider::Opencode,
+        Provider::Antigravity,
     ];
 
     /// Human-readable lowercase name, also used in `--ladder`.
@@ -30,6 +33,7 @@ impl Provider {
             Provider::Codex => "codex",
             Provider::Gemini => "gemini",
             Provider::Opencode => "opencode",
+            Provider::Antigravity => "antigravity",
         }
     }
 
@@ -40,6 +44,7 @@ impl Provider {
             Provider::Codex => "codex",
             Provider::Gemini => "gemini",
             Provider::Opencode => "opencode",
+            Provider::Antigravity => "agy",
         }
     }
 }
@@ -58,7 +63,7 @@ impl fmt::Display for UnknownProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown provider '{}' (expected claude, codex, gemini or opencode)",
+            "unknown provider '{}' (expected claude, codex, gemini, opencode or antigravity)",
             self.0
         )
     }

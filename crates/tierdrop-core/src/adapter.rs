@@ -19,8 +19,20 @@ pub trait Adapter {
     /// Build the command that runs `task`, optionally resuming from a handoff.
     fn command(&self, task: &Task, resume: Option<&Handoff>) -> Command;
 
-    /// Turn one line of CLI output into zero or more events.
+    /// Turn one line of stdout into zero or more events.
+    /// Rule: anything not understood is ignored, never a panic.
     fn parse(&mut self, line: &str) -> Vec<Event>;
+
+    /// One stderr line while the process is still running. Most CLIs say nothing
+    /// useful there; some (OpenCode with `--print-logs`) only report quota there,
+    /// while the process stays alive and silent.
+    fn parse_stderr(&mut self, _line: &str) -> Vec<Event> {
+        Vec::new()
+    }
+
+    /// The process exited. Close the turn if the CLI did not, using the exit code
+    /// and the stderr tail. See [`crate::adapters::close_on_exit`].
+    fn on_exit(&mut self, code: Option<i32>, stderr: &str) -> Vec<Event>;
 }
 
 #[cfg(test)]
@@ -45,7 +57,10 @@ mod tests {
             c
         }
         fn parse(&mut self, line: &str) -> Vec<Event> {
-            vec![Event::Output(line.to_string())]
+            vec![Event::Message(line.to_string())]
+        }
+        fn on_exit(&mut self, code: Option<i32>, stderr: &str) -> Vec<Event> {
+            crate::adapters::close_on_exit(false, code, stderr)
         }
     }
 
@@ -56,6 +71,7 @@ mod tests {
         assert!(a.probe().installed);
         let cmd = a.command(&Task::new("hi", "."), None);
         assert_eq!(cmd.get_program(), "echo");
-        assert_eq!(a.parse("x"), vec![Event::Output("x".into())]);
+        assert_eq!(a.parse("x"), vec![Event::Message("x".into())]);
+        assert!(a.parse_stderr("noise").is_empty());
     }
 }

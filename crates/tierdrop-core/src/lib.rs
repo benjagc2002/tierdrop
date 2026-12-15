@@ -1,6 +1,7 @@
 //! Core types for tierdrop: providers, tasks, events and the adapter contract.
 
 pub mod adapter;
+pub mod adapters;
 pub mod event;
 pub mod handoff;
 pub mod path;
