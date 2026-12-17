@@ -277,7 +277,12 @@ fn print_summary_table(results: &[TaskResult]) {
             .as_ref()
             .map(|rep| rep.attempts.len())
             .unwrap_or(0);
-        let cost = format!("${:.4}", result.cost_usd);
+        // Subscription CLIs report no cost; an empty float sum is -0.0. Show "-" for both.
+        let cost = if result.cost_usd > 0.0 {
+            format!("${:.4}", result.cost_usd)
+        } else {
+            "-".to_string()
+        };
         let branch = result.branch.as_deref().unwrap_or("-");
         println!(
             "{:<3} {:<15} {:<12} {:<11} {:<11} {}",
