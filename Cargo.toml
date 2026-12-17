@@ -3,11 +3,14 @@ resolver = "2"
 members = ["crates/tierdrop-core", "crates/tierdrop"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Benjamín González"]
 repository = "https://github.com/benjagc2002/tierdrop"
+homepage = "https://github.com/benjagc2002/tierdrop"
+keywords = ["ai", "agents", "cli", "llm", "git-worktree"]
+categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
