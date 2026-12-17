@@ -27,6 +27,22 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// A short, human hint of what a tool step touches: the first string parameter,
+/// reduced to its last path component when it looks like a path.
+fn tool_detail(info: &Value) -> Option<String> {
+    let params = info.get("parameters")?.as_object()?;
+    let first = params.values().find_map(Value::as_str)?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    let short = if first.contains('/') && !first.contains(' ') {
+        first.rsplit('/').find(|p| !p.is_empty()).unwrap_or(first)
+    } else {
+        first
+    };
+    Some(super::truncate(short, 80))
+}
+
 /// Steps that are not the user, the agent's words, thinking or an error are tools.
 fn is_tool(step_type: &str) -> bool {
     let t = step_type.to_lowercase();
@@ -92,21 +108,27 @@ impl AntigravityAdapter {
                 "{}:{idx}",
                 str_field(&u, "conversation_id").unwrap_or("agy")
             );
+            let info = u.get("tool_info");
+            let name = str_field(&u, "tool_name")
+                .or_else(|| info.and_then(|i| str_field(i, "name")))
+                .unwrap_or(step_type)
+                .to_string();
+            let detail = info.and_then(tool_detail);
             match state {
                 "ACTIVE" if !self.tools.contains_key(&idx) => {
                     self.tools.insert(idx, id.clone());
                     out.push(Event::ToolStart {
                         id,
-                        name: step_type.to_string(),
-                        detail: None,
+                        name: name.clone(),
+                        detail: detail.clone(),
                     });
                 }
                 "DONE" | "ERROR" | "FAILED" | "CANCELED" => {
                     if self.tools.remove(&idx).is_none() {
                         out.push(Event::ToolStart {
                             id: id.clone(),
-                            name: step_type.to_string(),
-                            detail: None,
+                            name: name.clone(),
+                            detail: detail.clone(),
                         });
                     }
                     out.push(Event::ToolEnd {
@@ -230,6 +252,29 @@ impl Adapter for AntigravityAdapter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn real_tool_step_uses_tool_name_and_file_detail() {
+        let ev = parse_all(
+            &mut AntigravityAdapter::default(),
+            &fixture("antigravity", "tool-read-file.ndjson"),
+        );
+        let starts: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolStart { name, detail, .. } => Some((name.clone(), detail.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![("read_file".to_string(), Some("a.txt".to_string()))]
+        );
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, Event::ToolEnd { ok: true, .. })));
+        assert!(matches!(ev.last(), Some(Event::TurnEnd { ok: true, .. })));
+    }
+
     use super::*;
     use crate::adapters::test_support::{fixture, parse_all};
     use std::path::Path;

@@ -149,6 +149,8 @@ fn run_cmd(
     let run_id = format!("{}-{}", now_ms(), std::process::id());
     let telemetry_path = default_telemetry_path();
     let warned_telemetry = AtomicBool::new(false);
+    let last_provider: std::sync::Mutex<std::collections::HashMap<usize, Provider>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
 
     let results = run_tasks(&cfg, &prompts, &adapters::for_provider, &|progress| {
         if let Progress::Finished { index, result } = &progress {
@@ -169,6 +171,17 @@ fn run_cmd(
                         }
                     }
                 }
+            }
+        }
+        // Say when a task moves down the ladder: that is the moment worth seeing.
+        if let Progress::Started { index, provider } = &progress {
+            let prev = last_provider
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*index, *provider);
+            if let Some(prev) = prev.filter(|p| p != provider) {
+                eprintln!("[{} {}] falling back from {prev}", index + 1, provider);
+                return;
             }
         }
         if let Some(line) = format_progress(&progress) {
@@ -259,9 +272,15 @@ fn format_progress(progress: &Progress) -> Option<String> {
             provider,
             event,
         } => match event {
-            Event::ToolStart { name, .. } => {
-                Some(format!("[{} {}] tool {name}", index + 1, provider))
-            }
+            Event::ToolStart { name, detail, .. } => Some(match detail {
+                Some(d) => format!(
+                    "[{} {}] tool {name} {}",
+                    index + 1,
+                    provider,
+                    adapters::truncate(d, 60)
+                ),
+                None => format!("[{} {}] tool {name}", index + 1, provider),
+            }),
             Event::Message(text) => {
                 let single = text.trim().replace(['\r', '\n'], " ");
                 if single.is_empty() {
@@ -286,7 +305,12 @@ fn format_progress(progress: &Progress) -> Option<String> {
                     .as_deref()
                     .and_then(|e| e.lines().map(str::trim).find(|l| !l.is_empty()))
                     .unwrap_or("unknown error");
-                Some(format!("[{} {}] failed: {first}", index + 1, provider))
+                Some(format!(
+                    "[{} {}] failed: {}",
+                    index + 1,
+                    provider,
+                    adapters::truncate(first, 100)
+                ))
             }
             Event::TextDelta(_)
             | Event::Usage { .. }
