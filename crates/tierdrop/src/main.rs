@@ -258,7 +258,7 @@ fn task_status(result: &TaskResult) -> &'static str {
 
 fn print_summary_table(results: &[TaskResult]) {
     println!(
-        "{:<3} {:<15} {:<12} {:<9} {:<9} branch",
+        "{:<3} {:<15} {:<12} {:<11} {:<11} branch",
         "#", "status", "provider", "attempts", "cost"
     );
     for result in results {
@@ -280,7 +280,7 @@ fn print_summary_table(results: &[TaskResult]) {
         let cost = format!("${:.4}", result.cost_usd);
         let branch = result.branch.as_deref().unwrap_or("-");
         println!(
-            "{:<3} {:<15} {:<12} {:<9} {:<9} {}",
+            "{:<3} {:<15} {:<12} {:<11} {:<11} {}",
             result.index + 1,
             status,
             provider,
@@ -294,8 +294,8 @@ fn print_summary_table(results: &[TaskResult]) {
 fn doctor() -> ExitCode {
     for p in Provider::ALL {
         match which(p.binary()) {
-            Some(path) => println!("{:<9} found    {}", p.name(), path.display()),
-            None => println!("{:<9} missing  ({} not on PATH)", p.name(), p.binary()),
+            Some(path) => println!("{:<11} found    {}", p.name(), path.display()),
+            None => println!("{:<11} missing  ({} not on PATH)", p.name(), p.binary()),
         }
     }
     ExitCode::SUCCESS

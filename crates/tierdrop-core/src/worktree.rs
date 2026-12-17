@@ -66,8 +66,21 @@ pub fn create(repo: &Path, id: &str) -> Result<Worktree, GitError> {
     let worktrees_dir = common.join("tierdrop-worktrees");
     std::fs::create_dir_all(&worktrees_dir).map_err(GitError::Io)?;
 
-    let path = worktrees_dir.join(id);
-    let branch = format!("tierdrop/{id}");
+    // Re-running the same prompt must not collide with the branch an earlier run left behind.
+    let mut k = 1usize;
+    let (path, branch) = loop {
+        let candidate = if k == 1 {
+            id.to_string()
+        } else {
+            format!("{id}-{k}")
+        };
+        let path = worktrees_dir.join(&candidate);
+        let branch = format!("tierdrop/{candidate}");
+        if !path.exists() && !branch_exists(repo, &branch) {
+            break (path, branch);
+        }
+        k += 1;
+    };
     let path_str = path.to_string_lossy().into_owned();
     run_git(repo, &["worktree", "add", "-b", &branch, &path_str, "HEAD"])?;
 
@@ -182,6 +195,17 @@ pub fn task_id(prompt: &str, n: usize) -> String {
     } else {
         format!("{trimmed}-{n}")
     }
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 fn has_user_email(dir: &Path) -> Result<bool, GitError> {
@@ -336,6 +360,16 @@ mod tests {
             "tierdrop: update files"
         );
         assert!(changed_files(repo.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_twice_with_same_id_gets_a_new_branch() {
+        let repo = init_repo();
+        let first = create(repo.path(), "same-1").expect("first");
+        remove(repo.path(), &first).expect("remove keeps the branch");
+        let second = create(repo.path(), "same-1").expect("second");
+        assert_eq!(second.branch, "tierdrop/same-1-2");
+        assert_ne!(first.path, second.path);
     }
 
     #[test]
