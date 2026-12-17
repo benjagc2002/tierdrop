@@ -2,11 +2,18 @@
 
 pub mod adapter;
 pub mod adapters;
+pub mod attempt;
+pub mod budget;
+pub mod config;
 pub mod event;
+pub mod fallback;
 pub mod handoff;
+pub mod health;
+pub mod ladder;
 pub mod path;
 pub mod provider;
 pub mod task;
+pub mod watchdog;
 
 pub use adapter::{Adapter, Probe};
 pub use event::Event;
