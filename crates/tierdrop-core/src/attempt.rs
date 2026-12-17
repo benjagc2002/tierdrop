@@ -140,6 +140,7 @@ pub fn run_attempt(
                 );
             }
             Ok(Line::Err(line)) => {
+                let line = adapters::strip_ansi(&line);
                 timers.on_line();
                 if stderr_tail.len() == STDERR_TAIL_LINES {
                     stderr_tail.pop_front();

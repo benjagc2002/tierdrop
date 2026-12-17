@@ -42,6 +42,49 @@ pub fn is_quota(text: &str) -> bool {
     PHRASES.iter().any(|p| t.contains(p))
 }
 
+/// Remove terminal escape sequences (colors, cursor moves, OSC titles). Some CLIs color
+/// their stderr even when it is a pipe, and the codes would end up in errors and reports.
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            // CSI: ESC [ params... final byte in @..~
+            Some('[') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            // OSC: ESC ] ... terminated by BEL or ESC \
+            Some(']') => {
+                chars.next();
+                while let Some(n) = chars.next() {
+                    if n == '\u{7}' {
+                        break;
+                    }
+                    if n == '\u{1b}' {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // Two-byte escape: drop the next char too.
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
 /// Current Unix time in milliseconds (0 if the clock is before the epoch).
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -146,6 +189,17 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn strip_ansi_removes_colors_and_osc_but_keeps_text() {
+        assert_eq!(
+            strip_ansi("\u{1b}[91m\u{1b}[1mError: \u{1b}[0mdatabase is locked"),
+            "Error: database is locked"
+        );
+        assert_eq!(strip_ansi("\u{1b}]0;title\u{7}plain"), "plain");
+        assert_eq!(strip_ansi("no escapes"), "no escapes");
+        assert_eq!(strip_ansi("trailing \u{1b}"), "trailing ");
+    }
+
     use super::*;
 
     #[test]
