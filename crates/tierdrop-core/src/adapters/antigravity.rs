@@ -283,7 +283,7 @@ mod tests {
     fn real_turn_gives_session_with_model_text_usage_once_and_duration() {
         let ev = parse_all(
             &mut AntigravityAdapter::default(),
-            &fixture("antigravity", "turno-ok.ndjson"),
+            &fixture("antigravity", "turn-ok.ndjson"),
         );
         assert!(
             matches!(&ev[0], Event::Session { session_id, model: Some(m) } if session_id == "b50e7e20-de39-4cfe-9650-773e4e7226cd" && m == "gemini-4-neon-low"),
@@ -318,7 +318,7 @@ mod tests {
         let before = now_ms();
         let ev = parse_all(
             &mut AntigravityAdapter::default(),
-            &fixture("antigravity", "limite-cuota.ndjson"),
+            &fixture("antigravity", "quota-limit.ndjson"),
         );
         assert!(
             !ev.iter().any(|e| matches!(e, Event::ToolStart { .. })),

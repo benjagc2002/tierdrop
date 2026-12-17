@@ -215,7 +215,7 @@ mod tests {
     fn real_turn_gives_session_message_usage_and_end() {
         let ev = parse_all(
             &mut CodexAdapter::default(),
-            &fixture("codex", "turno-ok.ndjson"),
+            &fixture("codex", "turn-ok.ndjson"),
         );
         assert!(
             matches!(&ev[0], Event::Session { session_id, .. } if session_id == "01a26d2e-90d9-7970-8af7-692fa943fcd6"),
@@ -239,7 +239,7 @@ mod tests {
 
     #[test]
     fn real_model_not_available_ends_with_an_error_and_is_not_quota() {
-        let text = fixture("codex", "modelo-no-disponible.ndjson");
+        let text = fixture("codex", "model-unavailable.ndjson");
         let mut a = CodexAdapter::default();
         let ev = parse_all(&mut a, &text);
         assert!(
@@ -258,7 +258,7 @@ mod tests {
             "not a quota failure"
         );
         // Already closed: on exit nothing is duplicated.
-        let stderr = fixture("codex", "modelo-no-disponible.stderr");
+        let stderr = fixture("codex", "model-unavailable.stderr");
         assert!(a.on_exit(Some(1), &stderr).is_empty());
     }
 

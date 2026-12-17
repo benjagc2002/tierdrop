@@ -233,16 +233,16 @@ mod tests {
         // A real non-quota failure (model not available) must not read as quota.
         assert!(!is_quota(&test_support::fixture(
             "codex",
-            "modelo-no-disponible.stderr"
+            "model-unavailable.stderr"
         )));
         // The real OpenCode log line for the main agent (`small=false`) is quota.
-        let real = test_support::fixture("opencode", "limite-gratis.stderr");
+        let real = test_support::fixture("opencode", "free-limit.stderr");
         let line = real.lines().find(|l| l.contains("small=false")).unwrap();
         assert!(is_quota(line), "{line}");
         // Antigravity's real stderr on an exhausted account.
         assert!(is_quota(&test_support::fixture(
             "antigravity",
-            "limite-cuota.stderr"
+            "quota-limit.stderr"
         )));
     }
 

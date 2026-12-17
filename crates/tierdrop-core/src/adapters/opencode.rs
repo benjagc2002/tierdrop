@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn real_turn_gives_session_message_and_usage_but_no_end() {
-        let text = fixture("opencode", "turno-ok.ndjson");
+        let text = fixture("opencode", "turn-ok.ndjson");
         let mut a = OpencodeAdapter::default();
         let ev = parse_all(&mut a, &text);
         assert!(
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn real_error_closes_the_turn_once() {
-        let text = fixture("opencode", "modelo-invalido.ndjson");
+        let text = fixture("opencode", "invalid-model.ndjson");
         let mut a = OpencodeAdapter::default();
         let ev = parse_all(&mut a, &text);
         assert!(
@@ -389,7 +389,7 @@ mod tests {
     /// and only once.
     #[test]
     fn the_real_free_quota_log_closes_the_turn_at_once() {
-        let err = fixture("opencode", "limite-gratis.stderr");
+        let err = fixture("opencode", "free-limit.stderr");
         let mut lines = err.lines();
         let mut a = OpencodeAdapter::default();
         let title = lines.next().unwrap();

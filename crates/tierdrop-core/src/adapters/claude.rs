@@ -406,7 +406,7 @@ mod tests {
     fn real_haiku_turn_gives_session_text_message_usage_and_end() {
         let ev = parse_all(
             &mut ClaudeAdapter::default(),
-            &fixture("claude", "turno-ok.ndjson"),
+            &fixture("claude", "turn-ok.ndjson"),
         );
         assert!(
             matches!(&ev[0], Event::Session { session_id, .. } if session_id == "7e156136-1a03-4fe2-9b09-956258d96284"),
@@ -442,7 +442,7 @@ mod tests {
     fn invalid_model_closes_with_the_real_error() {
         let ev = parse_all(
             &mut ClaudeAdapter::default(),
-            &fixture("claude", "modelo-invalido.ndjson"),
+            &fixture("claude", "invalid-model.ndjson"),
         );
         assert!(
             matches!(ev.last().unwrap(), Event::TurnEnd { ok: false, error: Some(e), .. } if e.contains("no-existe-xyz")),
@@ -457,7 +457,7 @@ mod tests {
         // `model_usage_since_last_result`.
         let ev = parse_all(
             &mut ClaudeAdapter::default(),
-            &fixture("claude", "resume-acumulado.ndjson"),
+            &fixture("claude", "resume-cumulative.ndjson"),
         );
         let usage_cost = ev.iter().find_map(|e| match e {
             Event::Usage { cost_usd, .. } => *cost_usd,
@@ -471,7 +471,7 @@ mod tests {
         // First turn of a session: cumulative and per-turn coincide.
         let ev = parse_all(
             &mut ClaudeAdapter::default(),
-            &fixture("claude", "primer-turno-opus.ndjson"),
+            &fixture("claude", "first-turn-opus.ndjson"),
         );
         assert!(
             matches!(ev.last().unwrap(), Event::TurnEnd { cost_usd: Some(x), .. } if (*x - 0.6599198).abs() < 1e-6),
@@ -791,7 +791,7 @@ mod tests {
         assert!(a.on_exit(Some(1), "x").is_empty(), "only once");
 
         let mut done = ClaudeAdapter::default();
-        for l in fixture("claude", "turno-ok.ndjson").lines() {
+        for l in fixture("claude", "turn-ok.ndjson").lines() {
             done.parse(l);
         }
         assert!(done.on_exit(Some(0), "").is_empty(), "already closed");
