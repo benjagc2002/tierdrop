@@ -12,8 +12,10 @@ pub mod health;
 pub mod ladder;
 pub mod path;
 pub mod provider;
+pub mod runner;
 pub mod task;
 pub mod watchdog;
+pub mod worktree;
 
 pub use adapter::{Adapter, Probe};
 pub use event::Event;

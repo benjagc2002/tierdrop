@@ -6,8 +6,11 @@ use crate::budget::{Budget, BudgetCheck, Ledger};
 use crate::health::Health;
 use crate::ladder::{Ladder, LadderState};
 use crate::watchdog::{Verdict, WatchdogConfig};
+use crate::worktree;
 use crate::{Adapter, Event, Handoff, Provider, Task};
 use std::io;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 /// Summary of one provider attempt recorded during a fallback run.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,19 +35,26 @@ pub struct RunReport {
     pub stop: Option<Stop>,
 }
 
+/// Mutable provider and budget state shared across tasks running in parallel.
+#[derive(Debug, Default)]
+pub struct Shared {
+    pub state: LadderState,
+    pub health: Health,
+    pub ledger: Option<Ledger>,
+}
+
 /// Runner that walks a [`Ladder`] for a single [`Task`].
 pub struct Fallback<'a> {
     pub ladder: &'a Ladder,
-    pub state: &'a mut LadderState,
-    pub health: &'a mut Health,
+    pub shared: &'a Mutex<Shared>,
     pub watchdog: WatchdogConfig,
-    pub budget: Option<(&'a Budget, &'a mut Ledger)>,
-    pub make_adapter: &'a mut dyn FnMut(Provider) -> Option<Box<dyn Adapter>>,
+    pub budget: Option<Budget>,
+    pub make_adapter: &'a (dyn Fn(Provider) -> Option<Box<dyn Adapter>> + Sync),
 }
 
 impl Fallback<'_> {
     pub fn run(
-        &mut self,
+        &self,
         task: &Task,
         on_event: &mut dyn FnMut(Provider, &Event),
     ) -> io::Result<RunReport> {
@@ -53,27 +63,34 @@ impl Fallback<'_> {
         let mut handoff: Option<Handoff> = None;
 
         while attempts.len() < max_attempts {
-            let now = adapters::now_ms();
-            if let Some((budget, ledger)) = self.budget.as_ref() {
-                if let BudgetCheck::Stop { spent_usd, cap_usd } = budget.check(ledger, now) {
-                    return Ok(RunReport {
-                        attempts,
-                        finished_by: None,
-                        stop: Some(Stop::Budget { spent_usd, cap_usd }),
-                    });
+            let provider = {
+                let mut shared = lock_shared(self.shared);
+                let now = adapters::now_ms();
+                if let Some(budget) = self.budget.as_ref() {
+                    let ledger = shared.ledger.get_or_insert_with(Ledger::default);
+                    if let BudgetCheck::Stop { spent_usd, cap_usd } = budget.check(ledger, now) {
+                        return Ok(RunReport {
+                            attempts,
+                            finished_by: None,
+                            stop: Some(Stop::Budget { spent_usd, cap_usd }),
+                        });
+                    }
                 }
-            }
 
-            let Some(provider) = self.ladder.pick(self.state, now) else {
-                return Ok(RunReport {
-                    attempts,
-                    finished_by: None,
-                    stop: Some(Stop::LadderExhausted),
-                });
+                match self.ladder.pick(&shared.state, now) {
+                    Some(p) => p,
+                    None => {
+                        return Ok(RunReport {
+                            attempts,
+                            finished_by: None,
+                            stop: Some(Stop::LadderExhausted),
+                        });
+                    }
+                }
             };
 
             let Some(mut adapter) = (self.make_adapter)(provider) else {
-                self.state.mark_broken(provider);
+                lock_shared(self.shared).state.mark_broken(provider);
                 continue;
             };
 
@@ -87,41 +104,51 @@ impl Fallback<'_> {
                 verdict: outcome.verdict.clone(),
                 cost_usd: outcome.cost_usd,
             });
-            if let Some((_, ledger)) = self.budget.as_mut() {
-                ledger.charge(outcome.cost_usd, adapters::now_ms());
-            }
 
-            if let Some(h) = last_message_handoff(&outcome.events) {
-                handoff = Some(h);
-            }
+            handoff = build_handoff(handoff, &outcome.events, &task.cwd);
 
-            match &outcome.verdict {
-                Verdict::Done => {
-                    self.health.record(provider, &outcome.verdict);
-                    return Ok(RunReport {
-                        attempts,
-                        finished_by: Some(provider),
-                        stop: None,
-                    });
+            let terminal = {
+                let mut shared = lock_shared(self.shared);
+                if let Some(ledger) = shared.ledger.as_mut() {
+                    ledger.charge(outcome.cost_usd, adapters::now_ms());
+                } else if self.budget.is_some() {
+                    let mut ledger = Ledger::default();
+                    ledger.charge(outcome.cost_usd, adapters::now_ms());
+                    shared.ledger = Some(ledger);
                 }
-                Verdict::Quota { resets_at } => {
-                    self.state.mark_exhausted(provider, *resets_at);
-                }
-                Verdict::Hung => {
-                    self.state.mark_exhausted(provider, None);
-                }
-                Verdict::Failed { duration_ms, .. } => {
-                    if self.health.record(provider, &outcome.verdict) {
-                        self.state.mark_broken(provider);
+
+                match &outcome.verdict {
+                    Verdict::Done => {
+                        shared.health.record(provider, &outcome.verdict);
+                        Some(Some(provider))
                     }
-                    if *duration_ms >= self.health.fast_fail_ms() {
-                        return Ok(RunReport {
-                            attempts,
-                            finished_by: None,
-                            stop: None,
-                        });
+                    Verdict::Quota { resets_at } => {
+                        shared.state.mark_exhausted(provider, *resets_at);
+                        None
+                    }
+                    Verdict::Hung => {
+                        shared.state.mark_exhausted(provider, None);
+                        None
+                    }
+                    Verdict::Failed { duration_ms, .. } => {
+                        if shared.health.record(provider, &outcome.verdict) {
+                            shared.state.mark_broken(provider);
+                        }
+                        if *duration_ms >= shared.health.fast_fail_ms() {
+                            Some(None)
+                        } else {
+                            None
+                        }
                     }
                 }
+            };
+
+            if let Some(finished_by) = terminal {
+                return Ok(RunReport {
+                    attempts,
+                    finished_by,
+                    stop: None,
+                });
             }
         }
 
@@ -133,12 +160,30 @@ impl Fallback<'_> {
     }
 }
 
-fn last_message_handoff(events: &[Event]) -> Option<Handoff> {
+fn lock_shared(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn build_handoff(prev: Option<Handoff>, events: &[Event], cwd: &Path) -> Option<Handoff> {
+    let summary = last_message(events)
+        .filter(|s| !s.is_empty())
+        .or_else(|| prev.map(|h| h.summary))
+        .unwrap_or_default();
+    let files_touched = worktree::changed_files(cwd).unwrap_or_default();
+
+    if summary.is_empty() && files_touched.is_empty() {
+        None
+    } else {
+        Some(Handoff {
+            summary,
+            files_touched,
+        })
+    }
+}
+
+fn last_message(events: &[Event]) -> Option<String> {
     events.iter().rev().find_map(|ev| match ev {
-        Event::Message(text) => Some(Handoff {
-            summary: text.clone(),
-            files_touched: Vec::new(),
-        }),
+        Event::Message(text) => Some(text.clone()),
         _ => None,
     })
 }
@@ -148,12 +193,28 @@ mod tests {
     use super::*;
     use crate::budget::OnExceed;
     use crate::Probe;
+    use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tempfile::TempDir;
 
     struct StubAdapter {
         provider: Provider,
         events: Vec<Event>,
-        on_handoff: Option<std::sync::Arc<std::sync::Mutex<Vec<Option<Handoff>>>>>,
+        script: String,
+        on_handoff: Option<Arc<Mutex<Vec<Option<Handoff>>>>>,
+    }
+
+    impl StubAdapter {
+        fn new(provider: Provider, events: Vec<Event>) -> Self {
+            Self {
+                provider,
+                events,
+                script: "echo trigger".to_string(),
+                on_handoff: None,
+            }
+        }
     }
 
     impl Adapter for StubAdapter {
@@ -163,12 +224,12 @@ mod tests {
         fn probe(&self) -> Probe {
             Probe::default()
         }
-        fn command(&self, _task: &Task, resume: Option<&Handoff>) -> Command {
+        fn command(&self, task: &Task, resume: Option<&Handoff>) -> Command {
             if let Some(log) = &self.on_handoff {
                 log.lock().unwrap().push(resume.cloned());
             }
             let mut cmd = Command::new("sh");
-            cmd.args(["-c", "echo trigger"]);
+            cmd.args(["-c", &self.script]).current_dir(&task.cwd);
             cmd
         }
         fn parse(&mut self, _line: &str) -> Vec<Event> {
@@ -181,30 +242,33 @@ mod tests {
 
     #[test]
     fn slow_failure_returns_without_finished_by_or_stop() {
+        let dir = TempDir::new().unwrap();
         let ladder = Ladder::new(vec![Provider::Opencode, Provider::Codex]).unwrap();
-        let mut state = LadderState::default();
-        let mut health = Health::new(1_000, 2);
-        let mut make = |p: Provider| -> Option<Box<dyn Adapter>> {
-            Some(Box::new(StubAdapter {
-                provider: p,
-                events: vec![Event::TurnEnd {
+        let shared = Mutex::new(Shared {
+            health: Health::new(1_000, 2),
+            ..Shared::default()
+        });
+        let make = |p: Provider| -> Option<Box<dyn Adapter>> {
+            Some(Box::new(StubAdapter::new(
+                p,
+                vec![Event::TurnEnd {
                     ok: false,
                     error: Some("tests failed".into()),
                     duration_ms: Some(5_000),
                     cost_usd: None,
                 }],
-                on_handoff: None,
-            }))
+            )))
         };
-        let mut fb = Fallback {
+        let fb = Fallback {
             ladder: &ladder,
-            state: &mut state,
-            health: &mut health,
+            shared: &shared,
             watchdog: WatchdogConfig::default(),
             budget: None,
-            make_adapter: &mut make,
+            make_adapter: &make,
         };
-        let report = fb.run(&Task::new("fix", "."), &mut |_, _| {}).unwrap();
+        let report = fb
+            .run(&Task::new("fix", dir.path()), &mut |_, _| {})
+            .unwrap();
         assert_eq!(report.attempts.len(), 1);
         assert_eq!(report.finished_by, None);
         assert_eq!(report.stop, None);
@@ -212,13 +276,13 @@ mod tests {
 
     #[test]
     fn missing_adapter_marks_provider_broken_and_handoff_carries_last_message() {
+        let dir = TempDir::new().unwrap();
         let ladder =
             Ladder::new(vec![Provider::Gemini, Provider::Opencode, Provider::Codex]).unwrap();
-        let mut state = LadderState::default();
-        let mut health = Health::default();
-        let handoffs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = Mutex::new(Shared::default());
+        let handoffs = Arc::new(Mutex::new(Vec::new()));
         let handoffs_ref = handoffs.clone();
-        let mut make = move |p: Provider| -> Option<Box<dyn Adapter>> {
+        let make = move |p: Provider| -> Option<Box<dyn Adapter>> {
             match p {
                 Provider::Gemini => None,
                 Provider::Opencode => Some(Box::new(StubAdapter {
@@ -228,6 +292,7 @@ mod tests {
                         Event::Message("partial progress".into()),
                         Event::QuotaExhausted { resets_at: None },
                     ],
+                    script: "echo trigger".into(),
                     on_handoff: Some(handoffs_ref.clone()),
                 })),
                 Provider::Codex => Some(Box::new(StubAdapter {
@@ -238,22 +303,28 @@ mod tests {
                         duration_ms: Some(50),
                         cost_usd: None,
                     }],
+                    script: "echo trigger".into(),
                     on_handoff: Some(handoffs_ref.clone()),
                 })),
                 _ => None,
             }
         };
-        let mut fb = Fallback {
+        let fb = Fallback {
             ladder: &ladder,
-            state: &mut state,
-            health: &mut health,
+            shared: &shared,
             watchdog: WatchdogConfig::default(),
             budget: None,
-            make_adapter: &mut make,
+            make_adapter: &make,
         };
-        let report = fb.run(&Task::new("fix", "."), &mut |_, _| {}).unwrap();
+        let report = fb
+            .run(&Task::new("fix", dir.path()), &mut |_, _| {})
+            .unwrap();
         assert_eq!(report.finished_by, Some(Provider::Codex));
-        assert!(!state.is_available(Provider::Gemini, adapters::now_ms()));
+        assert!(!shared
+            .lock()
+            .unwrap()
+            .state
+            .is_available(Provider::Gemini, adapters::now_ms()));
         let seen = handoffs.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0], None);
@@ -267,74 +338,151 @@ mod tests {
     }
 
     #[test]
-    fn budget_warn_allows_run_to_continue() {
+    fn handoff_includes_changed_files_from_git_repo_even_without_message() {
+        let dir = TempDir::new().unwrap();
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .arg("init")
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+
+        let ladder = Ladder::new(vec![Provider::Opencode, Provider::Codex]).unwrap();
+        let shared = Mutex::new(Shared::default());
+        let handoffs = Arc::new(Mutex::new(Vec::new()));
+        let handoffs_ref = handoffs.clone();
+
+        let make = move |p: Provider| -> Option<Box<dyn Adapter>> {
+            match p {
+                Provider::Opencode => Some(Box::new(StubAdapter {
+                    provider: p,
+                    events: vec![Event::QuotaExhausted { resets_at: None }],
+                    script: "echo hi > touched.txt; echo trigger".into(),
+                    on_handoff: Some(handoffs_ref.clone()),
+                })),
+                Provider::Codex => Some(Box::new(StubAdapter {
+                    provider: p,
+                    events: vec![Event::TurnEnd {
+                        ok: true,
+                        error: None,
+                        duration_ms: Some(10),
+                        cost_usd: None,
+                    }],
+                    script: "echo trigger".into(),
+                    on_handoff: Some(handoffs_ref.clone()),
+                })),
+                _ => None,
+            }
+        };
+
+        let fb = Fallback {
+            ladder: &ladder,
+            shared: &shared,
+            watchdog: WatchdogConfig::default(),
+            budget: None,
+            make_adapter: &make,
+        };
+        let report = fb
+            .run(&Task::new("edit", dir.path()), &mut |_, _| {})
+            .unwrap();
+        assert_eq!(report.finished_by, Some(Provider::Codex));
+        let seen = handoffs.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], None);
+        assert_eq!(
+            seen[1],
+            Some(Handoff {
+                summary: String::new(),
+                files_touched: vec![PathBuf::from("touched.txt")],
+            })
+        );
+    }
+
+    #[test]
+    fn budget_warn_allows_run_to_continue_and_initializes_missing_ledger() {
+        let dir = TempDir::new().unwrap();
         let ladder = Ladder::new(vec![Provider::Codex]).unwrap();
-        let mut state = LadderState::default();
-        let mut health = Health::default();
+        let shared = Mutex::new(Shared::default());
         let budget = Budget {
             daily_usd: 0.001,
             on_exceed: OnExceed::Warn,
         };
-        let mut ledger = Ledger::default();
-        ledger.charge(1.0, adapters::now_ms());
-        let mut make = |p: Provider| -> Option<Box<dyn Adapter>> {
-            Some(Box::new(StubAdapter {
-                provider: p,
-                events: vec![Event::TurnEnd {
+        let make = |p: Provider| -> Option<Box<dyn Adapter>> {
+            Some(Box::new(StubAdapter::new(
+                p,
+                vec![Event::TurnEnd {
                     ok: true,
                     error: None,
                     duration_ms: Some(10),
                     cost_usd: Some(0.01),
                 }],
-                on_handoff: None,
-            }))
+            )))
         };
-        let mut fb = Fallback {
+        let fb = Fallback {
             ladder: &ladder,
-            state: &mut state,
-            health: &mut health,
+            shared: &shared,
             watchdog: WatchdogConfig::default(),
-            budget: Some((&budget, &mut ledger)),
-            make_adapter: &mut make,
+            budget: Some(budget),
+            make_adapter: &make,
         };
-        let report = fb.run(&Task::new("fix", "."), &mut |_, _| {}).unwrap();
-        assert_eq!(report.finished_by, Some(Provider::Codex));
-        assert_eq!(report.stop, None);
+
+        // First run starts with shared.ledger == None, initializes it, and charges 0.01.
+        let first = fb
+            .run(&Task::new("fix", dir.path()), &mut |_, _| {})
+            .unwrap();
+        assert_eq!(first.finished_by, Some(Provider::Codex));
+        assert_eq!(first.stop, None);
+        let spent = shared
+            .lock()
+            .unwrap()
+            .ledger
+            .as_ref()
+            .expect("ledger initialized")
+            .spent_today(adapters::now_ms());
+        assert!((spent - 0.01).abs() < 1e-9);
+
+        // Second run exceeds daily_usd, but OnExceed::Warn allows it to continue.
+        let second = fb
+            .run(&Task::new("fix 2", dir.path()), &mut |_, _| {})
+            .unwrap();
+        assert_eq!(second.finished_by, Some(Provider::Codex));
+        assert_eq!(second.stop, None);
     }
 
     #[test]
     fn hard_cap_stops_repeated_distinct_fast_failures() {
+        let dir = TempDir::new().unwrap();
         let ladder = Ladder::new(vec![Provider::Opencode]).unwrap();
-        let mut state = LadderState::default();
-        let mut health = Health::default();
-        let mut attempt_num = 0usize;
-        let mut make = move |p: Provider| -> Option<Box<dyn Adapter>> {
-            attempt_num += 1;
-            let err = match attempt_num {
+        let shared = Mutex::new(Shared::default());
+        let attempt_num = AtomicUsize::new(0);
+        let make = move |p: Provider| -> Option<Box<dyn Adapter>> {
+            let n = attempt_num.fetch_add(1, Ordering::Relaxed) + 1;
+            let err = match n {
                 1 => "alpha failure",
                 2 => "beta failure",
                 _ => "gamma failure",
             };
-            Some(Box::new(StubAdapter {
-                provider: p,
-                events: vec![Event::TurnEnd {
+            Some(Box::new(StubAdapter::new(
+                p,
+                vec![Event::TurnEnd {
                     ok: false,
                     error: Some(err.into()),
                     duration_ms: Some(10),
                     cost_usd: None,
                 }],
-                on_handoff: None,
-            }))
+            )))
         };
-        let mut fb = Fallback {
+        let fb = Fallback {
             ladder: &ladder,
-            state: &mut state,
-            health: &mut health,
+            shared: &shared,
             watchdog: WatchdogConfig::default(),
             budget: None,
-            make_adapter: &mut make,
+            make_adapter: &make,
         };
-        let report = fb.run(&Task::new("fix", "."), &mut |_, _| {}).unwrap();
+        let report = fb
+            .run(&Task::new("fix", dir.path()), &mut |_, _| {})
+            .unwrap();
         assert_eq!(report.attempts.len(), 2);
         assert_eq!(report.finished_by, None);
         assert_eq!(report.stop, Some(Stop::LadderExhausted));

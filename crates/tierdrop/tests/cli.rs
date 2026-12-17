@@ -1,5 +1,6 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
+use tempfile::TempDir;
 
 fn tierdrop() -> Command {
     Command::cargo_bin("tierdrop").unwrap()
@@ -23,7 +24,12 @@ fn run_help_shows_flags() {
         .assert()
         .success()
         .stdout(predicate::str::contains("--ladder"))
-        .stdout(predicate::str::contains("--budget"));
+        .stdout(predicate::str::contains("--jobs"))
+        .stdout(predicate::str::contains("--daily-budget"))
+        .stdout(predicate::str::contains("--repo"))
+        .stdout(predicate::str::contains("--config"))
+        .stdout(predicate::str::contains("--in-place"))
+        .stdout(predicate::str::contains("--keep-worktrees"));
 }
 
 #[test]
@@ -45,30 +51,35 @@ fn doctor_lists_every_provider() {
 #[test]
 fn doctor_finds_binary_on_path_and_reports_missing() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("tierdrop-doctor-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let fake = dir.join("codex");
+    let dir = TempDir::new().unwrap();
+    let fake = dir.path().join("codex");
     std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     tierdrop()
         .arg("doctor")
-        .env("PATH", &dir)
+        .env("PATH", dir.path())
         .assert()
         .success()
         .stdout(predicate::str::is_match(r"codex\s+found").unwrap())
         .stdout(predicate::str::is_match(r"claude\s+missing").unwrap());
-
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn run_and_report_are_not_implemented() {
+fn run_without_ladder_exits_2_with_message() {
+    let dir = TempDir::new().unwrap();
     tierdrop()
-        .args(["run", "do a thing"])
+        .args(["run", "do a thing", "--repo"])
+        .arg(dir.path())
         .assert()
         .code(2)
-        .stderr(predicate::str::contains("not implemented yet"));
+        .stderr(predicate::str::contains(
+            "no ladder: pass --ladder or add tierdrop.toml",
+        ));
+}
+
+#[test]
+fn report_is_not_implemented() {
     tierdrop()
         .arg("report")
         .assert()
@@ -83,4 +94,36 @@ fn run_rejects_unknown_ladder_provider() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("unknown provider"));
+}
+
+#[test]
+fn run_in_place_with_multiple_prompts_exits_1_and_prints_table() {
+    let dir = TempDir::new().unwrap();
+    tierdrop()
+        .args([
+            "run",
+            "first task",
+            "second task",
+            "--in-place",
+            "--ladder",
+            "codex",
+            "--repo",
+        ])
+        .arg(dir.path())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("status"))
+        .stdout(predicate::str::contains("error"));
+}
+
+#[test]
+fn run_loads_ladder_from_repo_config_when_flag_omitted() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("tierdrop.toml"), "ladder = [\"codex\"]\n").unwrap();
+    tierdrop()
+        .args(["run", "first", "second", "--in-place", "--repo"])
+        .arg(dir.path())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("error"));
 }
