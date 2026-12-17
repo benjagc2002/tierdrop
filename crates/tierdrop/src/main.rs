@@ -1,16 +1,23 @@
 use clap::{Parser, Subcommand};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tierdrop_core::adapters;
 use tierdrop_core::budget::{Budget, OnExceed};
 use tierdrop_core::config::Config;
 use tierdrop_core::fallback::Stop;
 use tierdrop_core::ladder::Ladder;
+use tierdrop_core::report;
 use tierdrop_core::runner::{run_tasks, Progress, RunnerConfig, TaskResult};
+use tierdrop_core::telemetry::{self, AttemptLine};
 use tierdrop_core::watchdog::WatchdogConfig;
 use tierdrop_core::{path::which, Event, Provider};
 
 const DEFAULT_FAST_FAIL_MS: u64 = 15_000;
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(
@@ -53,9 +60,20 @@ enum Command {
         keep_worktrees: bool,
     },
     /// Check which provider CLIs are installed (no network)
-    Doctor,
+    Doctor {
+        /// Also run `<binary> --version` (5s timeout) for each found CLI
+        #[arg(long)]
+        versions: bool,
+    },
     /// Show a cost and reliability report of past runs
-    Report,
+    Report {
+        /// Only include attempts within the given window (e.g. 30m, 12h, 7d)
+        #[arg(long, value_name = "WINDOW")]
+        since: Option<String>,
+        /// Print the report as pretty JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,7 +146,31 @@ fn run_cmd(
         keep_worktrees,
     };
 
+    let run_id = format!("{}-{}", now_ms(), std::process::id());
+    let telemetry_path = default_telemetry_path();
+    let warned_telemetry = AtomicBool::new(false);
+
     let results = run_tasks(&cfg, &prompts, &adapters::for_provider, &|progress| {
+        if let Progress::Finished { index, result } = &progress {
+            if let (Some(path), Some(report)) = (telemetry_path.as_deref(), result.report.as_ref())
+            {
+                if !report.attempts.is_empty() {
+                    let lines: Vec<AttemptLine> = report
+                        .attempts
+                        .iter()
+                        .map(|r| AttemptLine::from_record(&run_id, index + 1, r))
+                        .collect();
+                    if let Err(err) = telemetry::append(path, &lines) {
+                        if !warned_telemetry.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "warning: failed to write telemetry {}: {err}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let Some(line) = format_progress(&progress) {
             eprintln!("{line}");
         }
@@ -161,27 +203,47 @@ fn load_config(repo: &Path, explicit: Option<&Path>) -> Result<Option<Config>, S
     Ok(Some(cfg))
 }
 
-fn default_ledger_path() -> Option<PathBuf> {
-    ledger_path_from_env(
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn default_state_dir() -> Option<PathBuf> {
+    state_dir_from_env(
+        std::env::var_os("TIERDROP_STATE_DIR").map(PathBuf::from),
         std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
         std::env::var_os("HOME").map(PathBuf::from),
     )
 }
 
-fn ledger_path_from_env(xdg_state_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+fn default_ledger_path() -> Option<PathBuf> {
+    default_state_dir().map(|d| d.join("ledger.json"))
+}
+
+fn default_telemetry_path() -> Option<PathBuf> {
+    default_state_dir().map(|d| d.join("attempts.ndjson"))
+}
+
+fn state_dir_from_env(
+    tierdrop_state_dir: Option<PathBuf>,
+    xdg_state_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(override_dir) = tierdrop_state_dir {
+        if !override_dir.as_os_str().is_empty() {
+            return Some(override_dir);
+        }
+    }
     if let Some(xdg) = xdg_state_home {
         if !xdg.as_os_str().is_empty() {
-            return Some(xdg.join("tierdrop").join("ledger.json"));
+            return Some(xdg.join("tierdrop"));
         }
     }
     if let Some(home) = home {
         if !home.as_os_str().is_empty() {
-            return Some(
-                home.join(".local")
-                    .join("state")
-                    .join("tierdrop")
-                    .join("ledger.json"),
-            );
+            return Some(home.join(".local").join("state").join("tierdrop"));
         }
     }
     None
@@ -296,9 +358,114 @@ fn print_summary_table(results: &[TaskResult]) {
     }
 }
 
-fn doctor() -> ExitCode {
+#[derive(Debug, PartialEq, Eq)]
+enum VersionProbe {
+    Output(String),
+    TimedOut,
+    Unavailable,
+}
+
+fn probe_version(path: &Path, timeout: Duration) -> VersionProbe {
+    let mut child = match std::process::Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return VersionProbe::Unavailable,
+    };
+
+    let stdout_rx = child.stdout.take().map(spawn_first_line_reader);
+    let stderr_rx = child.stderr.take().map(spawn_first_line_reader);
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let grace = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(200));
+                if let Some(line) = stdout_rx
+                    .and_then(|rx| rx.recv_timeout(grace).ok())
+                    .flatten()
+                {
+                    return VersionProbe::Output(line);
+                }
+                if let Some(line) = stderr_rx
+                    .and_then(|rx| rx.recv_timeout(grace).ok())
+                    .flatten()
+                {
+                    return VersionProbe::Output(line);
+                }
+                return VersionProbe::Unavailable;
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return VersionProbe::TimedOut;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(20)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return VersionProbe::Unavailable;
+            }
+        }
+    }
+}
+
+fn spawn_first_line_reader<R: Read + Send + 'static>(reader: R) -> mpsc::Receiver<Option<String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf_reader = BufReader::new(reader);
+        let mut buf = Vec::new();
+        let mut sent = false;
+        loop {
+            buf.clear();
+            match buf_reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if !sent {
+                        let text = String::from_utf8_lossy(&buf);
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            let _ = tx.send(Some(trimmed.to_string()));
+                            sent = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !sent {
+            let _ = tx.send(None);
+        }
+    });
+    rx
+}
+
+fn doctor(versions: bool) -> ExitCode {
     for p in Provider::ALL {
         match which(p.binary()) {
+            Some(path) if versions => match probe_version(&path, VERSION_PROBE_TIMEOUT) {
+                VersionProbe::Output(ver) => {
+                    println!("{:<11} found    {}  {ver}", p.name(), path.display());
+                }
+                VersionProbe::TimedOut => {
+                    println!(
+                        "{:<11} found    {}  (version timed out)",
+                        p.name(),
+                        path.display()
+                    );
+                }
+                VersionProbe::Unavailable => {
+                    println!("{:<11} found    {}", p.name(), path.display());
+                }
+            },
             Some(path) => println!("{:<11} found    {}", p.name(), path.display()),
             None => println!("{:<11} missing  ({} not on PATH)", p.name(), p.binary()),
         }
@@ -306,9 +473,64 @@ fn doctor() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn not_implemented(what: &str) -> ExitCode {
-    eprintln!("tierdrop {what}: not implemented yet");
-    ExitCode::from(2)
+fn report_cmd(since: Option<String>, json: bool) -> ExitCode {
+    let since_ms = match since {
+        Some(raw) => match report::parse_since(&raw) {
+            Some(window_ms) => Some(now_ms().saturating_sub(window_ms)),
+            None => {
+                eprintln!("invalid --since '{raw}': expected a duration like 30m, 12h, or 7d");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let Some(path) = default_telemetry_path() else {
+        eprintln!(
+            "could not determine state directory (set TIERDROP_STATE_DIR, XDG_STATE_HOME, or HOME)"
+        );
+        return ExitCode::from(2);
+    };
+
+    let (lines, malformed) = match telemetry::read_all(&path) {
+        Ok(res) => res,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            println!("no runs recorded yet ({})", path.display());
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            eprintln!("failed to read telemetry {}: {err}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+
+    if lines.is_empty() {
+        println!("no runs recorded yet ({})", path.display());
+        if malformed > 0 {
+            println!("skipped {malformed} malformed lines");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let rep = report::build(&lines, since_ms);
+    if json {
+        match serde_json::to_string_pretty(&rep) {
+            Ok(encoded) => println!("{encoded}"),
+            Err(err) => {
+                eprintln!("failed to encode report JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+        if malformed > 0 {
+            eprintln!("skipped {malformed} malformed lines");
+        }
+    } else {
+        print!("{}", report::render(&rep));
+        if malformed > 0 {
+            println!("skipped {malformed} malformed lines");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn main() -> ExitCode {
@@ -332,8 +554,8 @@ fn main() -> ExitCode {
             in_place,
             keep_worktrees,
         ),
-        Command::Doctor => doctor(),
-        Command::Report => not_implemented("report"),
+        Command::Doctor { versions } => doctor(versions),
+        Command::Report { since, json } => report_cmd(since, json),
     }
 }
 
@@ -343,20 +565,65 @@ mod tests {
     use tierdrop_core::fallback::RunReport;
 
     #[test]
-    fn ledger_path_prefers_xdg_state_home_over_home() {
+    fn state_dir_prefers_override_then_xdg_then_home() {
         assert_eq!(
-            ledger_path_from_env(Some(PathBuf::from("/xdg")), Some(PathBuf::from("/home/u"))),
-            Some(PathBuf::from("/xdg/tierdrop/ledger.json"))
+            state_dir_from_env(
+                Some(PathBuf::from("/custom")),
+                Some(PathBuf::from("/xdg")),
+                Some(PathBuf::from("/home/u")),
+            ),
+            Some(PathBuf::from("/custom"))
         );
         assert_eq!(
-            ledger_path_from_env(None, Some(PathBuf::from("/home/u"))),
-            Some(PathBuf::from("/home/u/.local/state/tierdrop/ledger.json"))
+            state_dir_from_env(
+                Some(PathBuf::from("")),
+                Some(PathBuf::from("/xdg")),
+                Some(PathBuf::from("/home/u")),
+            ),
+            Some(PathBuf::from("/xdg/tierdrop"))
         );
         assert_eq!(
-            ledger_path_from_env(Some(PathBuf::from("")), Some(PathBuf::from("/home/u"))),
-            Some(PathBuf::from("/home/u/.local/state/tierdrop/ledger.json"))
+            state_dir_from_env(None, None, Some(PathBuf::from("/home/u"))),
+            Some(PathBuf::from("/home/u/.local/state/tierdrop"))
         );
-        assert_eq!(ledger_path_from_env(None, None), None);
+        assert_eq!(
+            state_dir_from_env(
+                None,
+                Some(PathBuf::from("")),
+                Some(PathBuf::from("/home/u"))
+            ),
+            Some(PathBuf::from("/home/u/.local/state/tierdrop"))
+        );
+        assert_eq!(state_dir_from_env(None, None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_version_reads_first_non_empty_line_and_kills_on_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+
+        let ok_bin = dir.path().join("ok-cli");
+        std::fs::write(
+            &ok_bin,
+            "#!/bin/sh\necho ''\necho '  mycli 2.3.4  '\necho 'extra'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            probe_version(&ok_bin, Duration::from_secs(2)),
+            VersionProbe::Output("mycli 2.3.4".to_string())
+        );
+
+        let hang_bin = dir.path().join("hang-cli");
+        std::fs::write(&hang_bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&hang_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            probe_version(&hang_bin, Duration::from_millis(150)),
+            VersionProbe::TimedOut
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

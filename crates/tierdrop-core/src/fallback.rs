@@ -18,6 +18,11 @@ pub struct AttemptRecord {
     pub provider: Provider,
     pub verdict: Verdict,
     pub cost_usd: f64,
+    pub started_ms: u64,
+    pub duration_ms: u64,
+    pub first_output_ms: Option<u64>,
+    pub max_silence_ms: u64,
+    pub tool_calls: u32,
 }
 
 /// Reason a fallback run stopped before completing the task.
@@ -103,6 +108,11 @@ impl Fallback<'_> {
                 provider,
                 verdict: outcome.verdict.clone(),
                 cost_usd: outcome.cost_usd,
+                started_ms: outcome.started_ms,
+                duration_ms: outcome.duration_ms,
+                first_output_ms: outcome.first_output_ms,
+                max_silence_ms: outcome.max_silence_ms,
+                tool_calls: outcome.tool_calls,
             });
 
             handoff = build_handoff(handoff, &outcome.events, &task.cwd);

@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const STDERR_TAIL_LINES: usize = 50;
@@ -18,6 +18,64 @@ pub struct AttemptOutcome {
     pub verdict: Verdict,
     pub events: Vec<Event>,
     pub cost_usd: f64,
+    pub started_ms: u64,
+    pub duration_ms: u64,
+    pub first_output_ms: Option<u64>,
+    pub max_silence_ms: u64,
+    pub tool_calls: u32,
+}
+
+struct AttemptTimers {
+    started_ms: u64,
+    started_at: Instant,
+    first_output_ms: Option<u64>,
+    last_line_ms: u64,
+    max_silence_ms: u64,
+}
+
+impl AttemptTimers {
+    fn start() -> Self {
+        Self {
+            started_ms: adapters::now_ms(),
+            started_at: Instant::now(),
+            first_output_ms: None,
+            last_line_ms: 0,
+            max_silence_ms: 0,
+        }
+    }
+
+    fn on_line(&mut self) {
+        let elapsed = self.started_at.elapsed().as_millis() as u64;
+        if self.first_output_ms.is_none() {
+            self.first_output_ms = Some(elapsed);
+        }
+        let gap = elapsed.saturating_sub(self.last_line_ms);
+        if gap > self.max_silence_ms {
+            self.max_silence_ms = gap;
+        }
+        self.last_line_ms = elapsed;
+    }
+
+    fn finish(self, verdict: Verdict, events: Vec<Event>) -> AttemptOutcome {
+        let duration_ms = self.started_at.elapsed().as_millis() as u64;
+        let final_gap = duration_ms.saturating_sub(self.last_line_ms);
+        let max_silence_ms = self.max_silence_ms.max(final_gap);
+        let tool_calls = events
+            .iter()
+            .filter(|e| matches!(e, Event::ToolStart { .. }))
+            .count() as u32;
+        let cost_usd = compute_cost(&events);
+        AttemptOutcome {
+            verdict,
+            events,
+            cost_usd,
+            started_ms: self.started_ms,
+            duration_ms,
+            first_output_ms: self.first_output_ms,
+            max_silence_ms,
+            tool_calls,
+        }
+    }
 }
 
 enum Line {
@@ -44,6 +102,7 @@ pub fn run_attempt(
     }
 
     let mut child = cmd.spawn()?;
+    let mut timers = AttemptTimers::start();
     let stdout = child
         .stdout
         .take()
@@ -57,7 +116,7 @@ pub fn run_attempt(
     spawn_reader(stdout, tx.clone(), Line::Out);
     spawn_reader(stderr, tx, Line::Err);
 
-    let started_ms = adapters::now_ms();
+    let started_ms = timers.started_ms;
     let mut watchdog = Watchdog::new(*cfg, started_ms);
     let mut events = Vec::new();
     let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(STDERR_TAIL_LINES);
@@ -68,6 +127,7 @@ pub fn run_attempt(
     while eof_count < 2 {
         match rx.recv_timeout(POLL_INTERVAL) {
             Ok(Line::Out(line)) => {
+                timers.on_line();
                 let now = adapters::now_ms();
                 let parsed = adapter.parse(&line);
                 ingest_events(
@@ -80,6 +140,7 @@ pub fn run_attempt(
                 );
             }
             Ok(Line::Err(line)) => {
+                timers.on_line();
                 if stderr_tail.len() == STDERR_TAIL_LINES {
                     stderr_tail.pop_front();
                 }
@@ -113,12 +174,7 @@ pub fn run_attempt(
                         // A Done/Failed verdict was already observed, but the child never closed
                         // its pipes; kill the process group so we do not hang while draining.
                         kill_process_group(&mut child);
-                        let cost_usd = compute_cost(&events);
-                        return Ok(AttemptOutcome {
-                            verdict: done_or_failed,
-                            events,
-                            cost_usd,
-                        });
+                        return Ok(timers.finish(done_or_failed, events));
                     }
                     events.push(Event::Hang);
                     if let Some(ev) = events.last() {
@@ -132,12 +188,7 @@ pub fn run_attempt(
 
         if matches!(verdict, Some(Verdict::Quota { .. } | Verdict::Hung)) {
             kill_process_group(&mut child);
-            let cost_usd = compute_cost(&events);
-            return Ok(AttemptOutcome {
-                verdict: verdict.expect("matched Some"),
-                events,
-                cost_usd,
-            });
+            return Ok(timers.finish(verdict.expect("matched Some"), events));
         }
     }
 
@@ -167,12 +218,7 @@ pub fn run_attempt(
         }
     };
 
-    let cost_usd = compute_cost(&events);
-    Ok(AttemptOutcome {
-        verdict,
-        events,
-        cost_usd,
-    })
+    Ok(timers.finish(verdict, events))
 }
 
 fn spawn_reader<R: Read + Send + 'static>(
@@ -442,5 +488,81 @@ mod tests {
         assert_eq!(lines.len(), 50);
         assert_eq!(lines.first().copied(), Some("line-11"));
         assert_eq!(lines.last().copied(), Some("line-60"));
+    }
+
+    struct ToolCountingAdapter;
+
+    impl Adapter for ToolCountingAdapter {
+        fn provider(&self) -> Provider {
+            Provider::Codex
+        }
+        fn probe(&self) -> Probe {
+            Probe::default()
+        }
+        fn command(&self, _task: &Task, _resume: Option<&Handoff>) -> Command {
+            Command::new("sh")
+        }
+        fn parse(&mut self, line: &str) -> Vec<Event> {
+            match line {
+                "tool" => vec![Event::ToolStart {
+                    id: "t".into(),
+                    name: "Bash".into(),
+                    detail: None,
+                }],
+                "done" => vec![Event::TurnEnd {
+                    ok: true,
+                    error: None,
+                    duration_ms: None,
+                    cost_usd: None,
+                }],
+                _ => vec![Event::Message(line.into())],
+            }
+        }
+        fn on_exit(&mut self, _code: Option<i32>, _stderr: &str) -> Vec<Event> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn timings_capture_silence_gap_first_output_and_tool_calls() {
+        let mut adapter = ToolCountingAdapter;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo tool; sleep 1; echo tool; echo done"]);
+        let before = adapters::now_ms();
+        let outcome = run_attempt(&mut adapter, cmd, &WatchdogConfig::default(), &mut |_| {})
+            .expect("spawn sh");
+        let after = adapters::now_ms();
+
+        assert_eq!(outcome.verdict, Verdict::Done);
+        assert!(outcome.started_ms >= before && outcome.started_ms <= after);
+        assert!(
+            outcome.duration_ms >= 900,
+            "duration_ms={}",
+            outcome.duration_ms
+        );
+        let first = outcome.first_output_ms.expect("saw output");
+        assert!(first < 900, "first_output_ms={first}");
+        assert!(
+            outcome.max_silence_ms >= 900,
+            "max_silence_ms={}",
+            outcome.max_silence_ms
+        );
+        assert!(outcome.max_silence_ms <= outcome.duration_ms);
+        assert_eq!(outcome.tool_calls, 2);
+    }
+
+    #[test]
+    fn no_output_attempt_has_none_first_output_ms() {
+        let mut adapter = SilentAdapter;
+        let outcome = run_attempt(
+            &mut adapter,
+            Command::new("true"),
+            &WatchdogConfig::default(),
+            &mut |_| {},
+        )
+        .expect("spawn true");
+        assert_eq!(outcome.first_output_ms, None);
+        assert_eq!(outcome.max_silence_ms, outcome.duration_ms);
+        assert_eq!(outcome.tool_calls, 0);
     }
 }

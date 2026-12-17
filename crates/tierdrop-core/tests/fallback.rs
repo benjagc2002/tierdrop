@@ -219,3 +219,37 @@ fn finished_cli_with_orphan_holding_stdout_does_not_wait_for_hang_timeout() {
     );
     assert_eq!(report.finished_by, Some(Provider::Opencode));
 }
+
+#[test]
+fn slow_fake_cli_records_attempt_timings_in_record() {
+    let ladder = Ladder::new(vec![Provider::Codex]).unwrap();
+    let shared = Mutex::new(Shared::default());
+    let make = |p: Provider| -> Option<Box<dyn Adapter>> {
+        Some(Box::new(FakeAdapter::new(p, "fake-slow.sh")))
+    };
+
+    let fb = Fallback {
+        ladder: &ladder,
+        shared: &shared,
+        watchdog: WatchdogConfig::default(),
+        budget: None,
+        make_adapter: &make,
+    };
+
+    let report = fb
+        .run(&Task::new("slow task", "."), &mut |_, _| {})
+        .unwrap();
+    assert_eq!(report.finished_by, Some(Provider::Codex));
+    assert_eq!(report.attempts.len(), 1);
+    let rec = &report.attempts[0];
+    assert!(rec.started_ms > 0);
+    assert!(rec.duration_ms >= 900, "duration_ms={}", rec.duration_ms);
+    let first = rec.first_output_ms.expect("first_output_ms");
+    assert!(first < 900, "first_output_ms={first}");
+    assert!(
+        rec.max_silence_ms >= 900,
+        "max_silence_ms={}",
+        rec.max_silence_ms
+    );
+    assert_eq!(rec.tool_calls, 0);
+}
