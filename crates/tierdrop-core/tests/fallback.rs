@@ -291,3 +291,34 @@ fn all_quota_ladder_ends_as_ladder_exhausted() {
     assert!(matches!(report.attempts[0].verdict, Verdict::Quota { .. }));
     assert!(matches!(report.attempts[1].verdict, Verdict::Quota { .. }));
 }
+
+#[test]
+fn finished_cli_with_orphan_holding_stdout_does_not_wait_for_hang_timeout() {
+    let ladder = Ladder::new(vec![Provider::Opencode]).unwrap();
+    let mut state = LadderState::default();
+    let mut health = Health::default();
+    let mut make = |p: Provider| -> Option<Box<dyn Adapter>> {
+        Some(Box::new(FakeAdapter::new(p, "fake-orphan.sh")))
+    };
+
+    let mut fb = Fallback {
+        ladder: &ladder,
+        state: &mut state,
+        health: &mut health,
+        watchdog: WatchdogConfig {
+            hang_after_ms: 60_000,
+        },
+        budget: None,
+        make_adapter: &mut make,
+    };
+
+    let start = Instant::now();
+    let report = fb.run(&Task::new("do work", "."), &mut |_, _| {}).unwrap();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "waited on an orphan's pipe: {elapsed:?}"
+    );
+    assert_eq!(report.finished_by, Some(Provider::Opencode));
+}

@@ -91,7 +91,9 @@ impl Fallback<'_> {
                 ledger.charge(outcome.cost_usd, adapters::now_ms());
             }
 
-            handoff = last_message_handoff(&outcome.events);
+            if let Some(h) = last_message_handoff(&outcome.events) {
+                handoff = Some(h);
+            }
 
             match &outcome.verdict {
                 Verdict::Done => {

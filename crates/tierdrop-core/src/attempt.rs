@@ -63,6 +63,7 @@ pub fn run_attempt(
     let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(STDERR_TAIL_LINES);
     let mut verdict: Option<Verdict> = None;
     let mut eof_count = 0usize;
+    let mut exited: Option<std::process::ExitStatus> = None;
 
     while eof_count < 2 {
         match rx.recv_timeout(POLL_INTERVAL) {
@@ -98,6 +99,14 @@ pub fn run_attempt(
                 eof_count += 1;
             }
             Err(RecvTimeoutError::Timeout) => {
+                // The CLI itself exited but a grandchild still holds a pipe open:
+                // nothing more will come from the CLI, so stop draining now instead
+                // of waiting the full silence timeout.
+                if let Ok(Some(status)) = child.try_wait() {
+                    signal_process_group(&child);
+                    exited = Some(status);
+                    break;
+                }
                 let now = adapters::now_ms();
                 if let Some(Verdict::Hung) = watchdog.tick(now) {
                     if let Some(done_or_failed) = verdict {
@@ -132,7 +141,10 @@ pub fn run_attempt(
         }
     }
 
-    let status = child.wait()?;
+    let status = match exited {
+        Some(s) => s,
+        None => child.wait()?,
+    };
     let verdict = match verdict {
         Some(v) => v,
         None => {
@@ -212,22 +224,30 @@ fn ingest_events(
 }
 
 fn kill_process_group(child: &mut Child) {
+    signal_process_group(child);
+    #[cfg(not(unix))]
+    {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+/// SIGKILL the child's whole process group (unix). Does not reap the child.
+fn signal_process_group(child: &Child) {
     #[cfg(unix)]
     {
         let pgid = child.id() as libc::pid_t;
         if pgid > 0 {
-            // SAFETY: The child was spawned in its own process group (`process_group(0)`)
-            // and has not been reaped yet, so `-pgid` targets only that process group.
+            // SAFETY: The child was spawned in its own process group (`process_group(0)`),
+            // so `-pgid` targets only that group. If the leader was already reaped, the
+            // group id stays reserved while any member (an orphaned grandchild) is alive.
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
         }
     }
     #[cfg(not(unix))]
-    {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
+    let _ = child;
 }
 
 fn compute_cost(events: &[Event]) -> f64 {
